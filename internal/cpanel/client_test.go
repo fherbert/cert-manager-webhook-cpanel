@@ -1,8 +1,12 @@
 package cpanel
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -122,23 +126,17 @@ func TestAddTXTRecordIdempotent(t *testing.T) {
 }
 
 func TestDeleteTXTRecord(t *testing.T) {
-	callCount := 0
+	var removed atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/execute/DNS/parse_zone" {
-			callCount++
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			if callCount == 1 {
-				// First call for getZoneSerial - return SOA record
-				w.Write([]byte(`{"status":1,"errors":null,"messages":null,"warnings":null,"metadata":{},"data":[{"record_type":"SOA","data_b64":["bnMxLmV4YW1wbGUuY29tLg==","YWRtaW5AZXhhbXBsZS5jb20u","MjAyNDAzMDQwMQ==","3600","1800","1209600","86400"]}]}`))
-			} else {
-				// Second call for fetchZoneRecords - return SOA and TXT records
-				w.Write([]byte(`{"status":1,"errors":null,"messages":null,"warnings":null,"metadata":{},"data":[{"record_type":"SOA","data_b64":["bnMxLmV4YW1wbGUuY29tLg==","YWRtaW5AZXhhbXBsZS5jb20u","MjAyNDAzMDQwMQ==","3600","1800","1209600","86400"]},{"line_index":5,"dname":"_acme-challenge.example.com","record_type":"TXT","data":["test-token"]}]}`))
-			}
+			w.Write([]byte(`{"status":1,"errors":null,"messages":null,"warnings":null,"metadata":{},"data":[{"record_type":"SOA","data_b64":["bnMxLmV4YW1wbGUuY29tLg==","YWRtaW5AZXhhbXBsZS5jb20u","MjAyNDAzMDQwMQ==","3600","1800","1209600","86400"]},{"line_index":5,"dname":"_acme-challenge.example.com","record_type":"TXT","data":["test-token"]}]}`))
 			return
 		}
 
 		if r.URL.Path == "/execute/DNS/mass_edit_zone" {
+			removed.Store(true)
 			query := r.URL.Query()
 			if query.Get("zone") != "example.com" {
 				t.Errorf("unexpected zone: %s", query.Get("zone"))
@@ -169,5 +167,85 @@ func TestDeleteTXTRecord(t *testing.T) {
 	err := client.DeleteTXTRecord("example.com", "_acme-challenge.example.com", "test-token")
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
+	}
+	if !removed.Load() {
+		t.Error("expected mass_edit_zone to be called")
+	}
+}
+
+func TestTXTRecordLifecycle(t *testing.T) {
+	var edits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if query.Get("zone") != "example.com" {
+			t.Errorf("unexpected zone: %s", query.Get("zone"))
+		}
+
+		switch r.URL.Path {
+		case "/execute/DNS/parse_zone":
+			records := []string{
+				`{"record_type":"SOA","data_b64":["bnM=","YWRtaW4=","MjAyNDAzMDQwMQ=="]}`,
+				`{"line_index":6,"record_type":"TXT","dname_b64":"X2FjbWUtY2hhbGxlbmdl","data_b64":["b3RoZXItdG9rZW4="]}`,
+				`{"line_index":7,"record_type":"TXT","dname_b64":"X2FjbWUtY2hhbGxlbmdlLm90aGVyLmV4YW1wbGUuY29tLg==","data_b64":["dGVzdC10b2tlbg=="]}`,
+				`{"line_index":8,"record_type":"CNAME","dname_b64":"X2FjbWUtY2hhbGxlbmdl","data_b64":["dGVzdC10b2tlbg=="]}`,
+				`{"line_index":9,"record_type":"TXT","dname_b64":"X2FjbWUtY2hhbGxlbmdlLmV4YW1wbGUuY29t","data_b64":["dGVzdC10b2tlbg=="]}`,
+				`{"line_index":10,"record_type":"TXT","dname_b64":"X2FjbWUtY2hhbGxlbmdl","data_b64":["dGVzdC10b2tlbg==","b3RoZXItdG9rZW4="]}`,
+			}
+			if edits.Load() == 0 {
+				records = append(records,
+					`{"line_index":5,"record_type":"TXT","dname_b64":"X0FDTUUtQ0hBTExFTkdFLkV4YW1wbGUuY29tLg==","data_b64":["dGVzdC10b2tlbg=="]}`,
+					`{"line_index":11,"record_type":"TXT","dname_b64":"X2FjbWUtY2hhbGxlbmdl","data_b64":["dGVzdC0=","dG9rZW4="]}`,
+				)
+			}
+			fmt.Fprintf(w, `{"status":1,"data":[%s]}`, strings.Join(records, ","))
+		case "/execute/DNS/mass_edit_zone":
+			edits.Add(1)
+			if query.Get("serial") != "2024030401" || query.Has("add") ||
+				!reflect.DeepEqual(query["remove"], []string{"5", "11"}) {
+				t.Errorf("expected only matching lines 5 and 11 to be removed, got %v", query)
+			}
+			fmt.Fprint(w, `{"status":1}`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{Endpoint: server.URL})
+	if err := client.AddTXTRecord("example.com", "_acme-challenge", "test-token", 300); err != nil {
+		t.Fatalf("present existing record: %v", err)
+	}
+	if got := edits.Load(); got != 0 {
+		t.Fatalf("present made %d edits, want none", got)
+	}
+	for i := 0; i < 2; i++ {
+		if err := client.DeleteTXTRecord("example.com", "_acme-challenge", "test-token"); err != nil {
+			t.Fatalf("cleanup attempt %d: %v", i+1, err)
+		}
+		if got := edits.Load(); got != 1 {
+			t.Fatalf("after cleanup attempt %d: got %d edits, want 1", i+1, got)
+		}
+	}
+}
+
+func TestDeleteTXTRecordEditError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/execute/DNS/parse_zone":
+			fmt.Fprint(w, `{"status":1,"data":[{"record_type":"SOA","data_b64":["bnM=","YWRtaW4=","MjAyNDAzMDQwMQ=="]},{"line_index":0,"record_type":"TXT","dname_b64":"X2FjbWUtY2hhbGxlbmdl","data_b64":["dGVzdC10b2tlbg=="]}]}`)
+		case "/execute/DNS/mass_edit_zone":
+			if got := r.URL.Query().Get("remove"); got != "0" {
+				t.Errorf("unexpected remove: %q", got)
+			}
+			fmt.Fprint(w, `{"status":0,"errors":["serial mismatch"]}`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{Endpoint: server.URL})
+	if err := client.DeleteTXTRecord("example.com", "_acme-challenge", "test-token"); err == nil || !strings.Contains(err.Error(), "serial mismatch") {
+		t.Fatalf("expected serial mismatch error, got %v", err)
 	}
 }

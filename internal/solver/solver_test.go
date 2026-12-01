@@ -126,6 +126,20 @@ func TestExtractZoneAndRecord(t *testing.T) {
 			wantZone:   "herbert.org.nz",
 			wantRecord: "",
 		},
+		{
+			name:       "mixed-case zone suffix",
+			fqdn:       "_acme-challenge.EXAMPLE.com.",
+			cfg:        &CPanelDNSProviderConfig{Zone: "example.com."},
+			wantZone:   "example.com",
+			wantRecord: "_acme-challenge",
+		},
+		{
+			name:       "out-of-zone name stays absolute",
+			fqdn:       "_acme-challenge.other.com.",
+			cfg:        &CPanelDNSProviderConfig{Zone: "example.com"},
+			wantZone:   "example.com",
+			wantRecord: "_acme-challenge.other.com.",
+		},
 	}
 
 	for _, tt := range tests {
