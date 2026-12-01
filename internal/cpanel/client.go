@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,16 @@ type uapiResponse struct {
 	Data     json.RawMessage `json:"data"`
 }
 
+type zoneRecord struct {
+	RecordType string   `json:"record_type"`
+	LineIndex  *int     `json:"line_index"`
+	NameB64    string   `json:"dname_b64"`
+	DataB64    []string `json:"data_b64"`
+	Name       string   `json:"dname"`
+	Data       []string `json:"data"`
+	TXTData    string   `json:"txtdata"`
+}
+
 func (c *Client) AddTXTRecord(zone, name, value string, ttl int) error {
 	cacheKey := fmt.Sprintf("%s:%s:%s", zone, name, value)
 
@@ -63,24 +74,24 @@ func (c *Client) AddTXTRecord(zone, name, value string, ttl int) error {
 	}
 	c.recordCacheMu.RUnlock()
 
-	// Check if record already exists in DNS (idempotent operation)
-	existingRecords, err := c.fetchZoneRecords(zone, name, "TXT")
+	records, err := c.parseZone(zone)
+	if err != nil {
+		return fmt.Errorf("failed to parse zone: %w", err)
+	}
+
+	matches, err := matchingTXTRecords(records, zone, name, value)
 	if err != nil {
 		return fmt.Errorf("failed to fetch existing records: %w", err)
 	}
 
-	// Check if this exact record already exists
-	for _, record := range existingRecords {
-		if txtData, ok := record["txtdata"].(string); ok && txtData == value {
-			// Record already exists, update cache and return
-			c.recordCacheMu.Lock()
-			c.recordCache[cacheKey] = time.Now()
-			c.recordCacheMu.Unlock()
-			return nil
-		}
+	if len(matches) > 0 {
+		c.recordCacheMu.Lock()
+		c.recordCache[cacheKey] = time.Now()
+		c.recordCacheMu.Unlock()
+		return nil
 	}
 
-	serial, err := c.getZoneSerial(zone)
+	serial, err := zoneSerial(records)
 	if err != nil {
 		return fmt.Errorf("failed to get zone serial: %w", err)
 	}
@@ -99,7 +110,7 @@ func (c *Client) AddTXTRecord(zone, name, value string, ttl int) error {
 
 	params := url.Values{}
 	params.Set("zone", zone)
-	params.Set("serial", fmt.Sprintf("%d", serial))
+	params.Set("serial", serial)
 	params.Set("add", string(recordJSON))
 
 	err = c.callUAPI("DNS", "mass_edit_zone", params)
@@ -124,102 +135,45 @@ func (c *Client) AddTXTRecord(zone, name, value string, ttl int) error {
 func (c *Client) DeleteTXTRecord(zone, name, value string) error {
 	cacheKey := fmt.Sprintf("%s:%s:%s", zone, name, value)
 
-	serial, err := c.getZoneSerial(zone)
+	records, err := c.parseZone(zone)
 	if err != nil {
-		return fmt.Errorf("failed to get zone serial: %w", err)
+		return fmt.Errorf("failed to parse zone: %w", err)
 	}
 
-	records, err := c.fetchZoneRecords(zone, name, "TXT")
+	matches, err := matchingTXTRecords(records, zone, name, value)
 	if err != nil {
 		return err
 	}
 
-	for _, record := range records {
-		txtData, ok := record["txtdata"].(string)
-		if !ok {
-			continue
-		}
-
-		if txtData != value {
-			continue
-		}
-
-		lineIndex, ok := record["line_index"].(float64)
-		if !ok {
-			continue
+	if len(matches) > 0 {
+		serial, err := zoneSerial(records)
+		if err != nil {
+			return fmt.Errorf("failed to get zone serial: %w", err)
 		}
 
 		params := url.Values{}
 		params.Set("zone", zone)
-		params.Set("serial", fmt.Sprintf("%d", serial))
-		params.Set("remove", fmt.Sprintf("%d", int(lineIndex)))
+		params.Set("serial", serial)
+		for _, record := range matches {
+			if record.LineIndex == nil || *record.LineIndex < 0 {
+				return fmt.Errorf("matching TXT record has no valid line index")
+			}
+			params.Add("remove", strconv.Itoa(*record.LineIndex))
+		}
 
 		if err := c.callUAPI("DNS", "mass_edit_zone", params); err != nil {
 			return err
 		}
-
-		// Remove from cache after successful deletion
-		c.recordCacheMu.Lock()
-		delete(c.recordCache, cacheKey)
-		c.recordCacheMu.Unlock()
 	}
+
+	c.recordCacheMu.Lock()
+	delete(c.recordCache, cacheKey)
+	c.recordCacheMu.Unlock()
 
 	return nil
 }
 
-func (c *Client) getZoneSerial(zone string) (int, error) {
-	params := url.Values{}
-	params.Set("zone", zone)
-
-	resp, err := c.callUAPIWithResponse("DNS", "parse_zone", params)
-	if err != nil {
-		return 0, err
-	}
-
-	// parse_zone returns data as an array of zone records
-	// Find the SOA record which contains the serial in data_b64[2]
-	var parsed []interface{}
-	if err := json.Unmarshal(resp.Data, &parsed); err != nil {
-		return 0, fmt.Errorf("failed to unmarshal data: %w", err)
-	}
-
-	for _, item := range parsed {
-		record, ok := item.(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		recType, _ := record["record_type"].(string)
-		if recType == "SOA" {
-			// SOA record data is: [primary-ns, admin-email, serial, refresh, retry, expire, minimum]
-			data, ok := record["data_b64"].([]interface{})
-			if !ok || len(data) < 3 {
-				continue
-			}
-
-			// data[2] is the serial number (base64 encoded)
-			serialB64, ok := data[2].(string)
-			if !ok {
-				continue
-			}
-
-			// Decode base64
-			serialBytes, err := base64.StdEncoding.DecodeString(serialB64)
-			if err != nil {
-				continue
-			}
-
-			// Parse as integer
-			serial := 0
-			fmt.Sscanf(string(serialBytes), "%d", &serial)
-			return serial, nil
-		}
-	}
-
-	return 0, fmt.Errorf("SOA record not found in zone")
-}
-
-func (c *Client) fetchZoneRecords(zone, name, recordType string) ([]map[string]interface{}, error) {
+func (c *Client) parseZone(zone string) ([]zoneRecord, error) {
 	params := url.Values{}
 	params.Set("zone", zone)
 
@@ -228,34 +182,84 @@ func (c *Client) fetchZoneRecords(zone, name, recordType string) ([]map[string]i
 		return nil, err
 	}
 
-	var parsed []interface{}
-	if err := json.Unmarshal(resp.Data, &parsed); err != nil {
+	var records []zoneRecord
+	if err := json.Unmarshal(resp.Data, &records); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal data: %w", err)
 	}
+	return records, nil
+}
 
-	records := make([]map[string]interface{}, 0)
-	for _, item := range parsed {
-		record, ok := item.(map[string]interface{})
-		if !ok {
+func zoneSerial(records []zoneRecord) (string, error) {
+	for _, record := range records {
+		if record.RecordType != "SOA" || len(record.DataB64) < 3 {
 			continue
 		}
 
-		recType, _ := record["record_type"].(string)
-		recName, _ := record["dname"].(string)
+		serial, err := base64.StdEncoding.DecodeString(record.DataB64[2])
+		if err != nil {
+			return "", fmt.Errorf("invalid SOA serial: %w", err)
+		}
+		if _, err := strconv.ParseUint(string(serial), 10, 64); err != nil {
+			return "", fmt.Errorf("invalid SOA serial: %w", err)
+		}
+		return string(serial), nil
+	}
 
-		// Match by exact name or if name is empty (fetch all records of this type)
-		nameMatches := name == "" || recName == name
-		if recType == recordType && nameMatches {
-			if data, ok := record["data"].([]interface{}); ok && len(data) > 0 {
-				if txtData, ok := data[0].(string); ok {
-					record["txtdata"] = txtData
-				}
+	return "", fmt.Errorf("SOA record not found in zone")
+}
+
+func matchingTXTRecords(records []zoneRecord, zone, name, value string) ([]zoneRecord, error) {
+	owner := absoluteName(zone, name)
+	var matches []zoneRecord
+	for _, record := range records {
+		if record.RecordType != "TXT" || (record.Name == "" && record.NameB64 == "") {
+			continue
+		}
+
+		recordName := record.Name
+		if record.NameB64 != "" {
+			decoded, err := base64.StdEncoding.DecodeString(record.NameB64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid TXT owner: %w", err)
 			}
-			records = append(records, record)
+			recordName = string(decoded)
+		}
+		if !strings.EqualFold(absoluteName(zone, recordName), owner) {
+			continue
+		}
+
+		txt := record.TXTData
+		if record.DataB64 != nil {
+			var data strings.Builder
+			for _, chunk := range record.DataB64 {
+				decoded, err := base64.StdEncoding.DecodeString(chunk)
+				if err != nil {
+					return nil, fmt.Errorf("invalid TXT data: %w", err)
+				}
+				data.Write(decoded)
+			}
+			txt = data.String()
+		} else if len(record.Data) > 0 {
+			txt = strings.Join(record.Data, "")
+		}
+
+		if txt == value {
+			matches = append(matches, record)
 		}
 	}
 
-	return records, nil
+	return matches, nil
+}
+
+func absoluteName(zone, name string) string {
+	if strings.HasSuffix(name, ".") {
+		return name
+	}
+	zone = strings.TrimSuffix(zone, ".") + "."
+	if name == "" || name == "@" {
+		return zone
+	}
+	return name + "." + zone
 }
 
 func (c *Client) callUAPI(module, function string, params url.Values) error {
